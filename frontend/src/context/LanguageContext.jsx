@@ -47,6 +47,8 @@ const translations = {
     intermediate: "Traduction intermediaire (Arabe)",
     errorEmpty: "Veuillez entrer du texte en Tifinagh",
     errorServer: "Erreur de connexion au serveur",
+    errorTimeout: "Le serveur met trop de temps a repondre. Veuillez reessayer.",
+    warningNotTifinagh: "Attention : le texte ne semble pas contenir de caracteres Tifinagh.",
   },
   ar: {
     home: "\u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629",
@@ -92,6 +94,8 @@ const translations = {
     intermediate: "\u0627\u0644\u062a\u0631\u062c\u0645\u0629 \u0627\u0644\u0648\u0633\u064a\u0637\u0629 (\u0627\u0644\u0639\u0631\u0628\u064a\u0629)",
     errorEmpty: "\u064a\u0631\u062c\u0649 \u0625\u062f\u062e\u0627\u0644 \u0646\u0635 \u0628\u062a\u064a\u0641\u064a\u0646\u0627\u063a",
     errorServer: "\u062e\u0637\u0623 \u0641\u064a \u0627\u0644\u0627\u062a\u0635\u0627\u0644 \u0628\u0627\u0644\u062e\u0627\u062f\u0645",
+    errorTimeout: "\u0627\u0644\u062e\u0627\u062f\u0645 \u064a\u0633\u062a\u063a\u0631\u0642 \u0648\u0642\u062a\u0627 \u0637\u0648\u064a\u0644\u0627. \u064a\u0631\u062c\u0649 \u0627\u0644\u0645\u062d\u0627\u0648\u0644\u0629 \u0645\u0631\u0629 \u0623\u062e\u0631\u0649.",
+    warningNotTifinagh: "\u062a\u0646\u0628\u064a\u0647: \u0627\u0644\u0646\u0635 \u0644\u0627 \u064a\u062d\u062a\u0648\u064a \u0639\u0644\u0649 \u0623\u062d\u0631\u0641 \u062a\u064a\u0641\u064a\u0646\u0627\u063a.",
   },
 };
 
