@@ -130,11 +130,24 @@ L'application est accessible sur `http://localhost:3000`
 | Variable | Description | Requis |
 |---|---|---|
 | `HF_TOKEN` | Token Hugging Face pour l'API d'inference | Oui |
+| `HF_API_URL` | Endpoint API personnalise (si DNS bloque) | Non |
+
+### Endpoints utilises (fallback automatique)
+
+Le backend essaie automatiquement plusieurs endpoints dans l'ordre :
+
+1. `HF_API_URL` (si configure dans `.env`)
+2. `https://router.huggingface.co/hf-inference/models`
+3. `https://api-inference.huggingface.co/models`
+4. `https://api-inference.hf.co/models`
+5. `huggingface_hub.InferenceClient` (fallback Python)
+
+Si `api-inference.huggingface.co` est inaccessible (DNS), le backend bascule automatiquement sur un endpoint alternatif.
 
 ## Technologies
 
 - **Frontend** : React.js, Tailwind CSS, Framer Motion, React Icons, React Router
-- **Backend** : Python, Flask, Flask-CORS, python-dotenv, requests
+- **Backend** : Python, Flask, Flask-CORS, python-dotenv, requests, huggingface_hub
 - **IA** : Hugging Face Inference API (pas de telechargement local)
 - **Modeles** :
   - Fine-tune : [Oumaima03/nllb-zgh-arb-V2](https://huggingface.co/Oumaima03/nllb-zgh-arb-V2)
