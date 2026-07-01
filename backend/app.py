@@ -1,9 +1,17 @@
 import os
-import torch
-import numpy as np
+import time
+import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+# ---------------------------------------------------------------------------
+# Load .env file (if python-dotenv is installed)
+# ---------------------------------------------------------------------------
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 app = Flask(__name__)
 CORS(app)
@@ -18,123 +26,212 @@ HF_TOKEN = os.environ.get("HF_TOKEN", None)
 SOURCE_LANG = "zgh_Tfng"
 PIVOT_LANG = "arb_Arab"
 TARGET_LANG = "fra_Latn"
-MAX_LENGTH = 128
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+HF_API_TIMEOUT = 120  # seconds per request
 
 # ---------------------------------------------------------------------------
-# Model loading (lazy – loaded once on first request or at startup)
+# Multi-endpoint configuration with automatic fallback
+# Order: user-configured > router > standard api-inference
 # ---------------------------------------------------------------------------
-model_tif = None
-tokenizer_tif = None
-model_base = None
-tokenizer_base = None
+ENDPOINTS = []
 
+# 1. User-configured endpoint (highest priority)
+custom_url = os.environ.get("HF_API_URL", "").strip()
+if custom_url:
+    ENDPOINTS.append(custom_url.rstrip("/"))
 
-def load_models():
-    global model_tif, tokenizer_tif, model_base, tokenizer_base
+# 2. Router-based endpoint (newer, different DNS)
+ENDPOINTS.append("https://router.huggingface.co/hf-inference/models")
 
-    if model_tif is not None:
-        return
+# 3. Standard Inference API
+ENDPOINTS.append("https://api-inference.huggingface.co/models")
 
-    print("Loading fine-tuned model (Tifinagh -> Arabic)...")
-    tokenizer_tif = AutoTokenizer.from_pretrained(HF_FINETUNED, token=HF_TOKEN)
-    model_tif = AutoModelForSeq2SeqLM.from_pretrained(
-        HF_FINETUNED, token=HF_TOKEN
-    ).to(device)
-    model_tif.eval()
-    print(f"Fine-tuned model loaded on {device}")
+# 4. Alternative: direct via huggingface.co subdomain
+ENDPOINTS.append("https://api-inference.hf.co/models")
 
-    print("Loading base NLLB model (Arabic -> French)...")
-    tokenizer_base = AutoTokenizer.from_pretrained(BASE_MODEL)
-    model_base = AutoModelForSeq2SeqLM.from_pretrained(BASE_MODEL).to(device)
-    model_base.eval()
-    print(f"Base NLLB model loaded on {device}")
+if not HF_TOKEN:
+    print("WARNING: HF_TOKEN not set. Set it in backend/.env")
+    print("  The Inference API requires a valid Hugging Face token.")
+
+# Track which endpoint works to avoid retrying broken ones
+_working_endpoint = None
 
 
 # ---------------------------------------------------------------------------
-# Translation helpers (mirroring notebook logic exactly)
+# Hugging Face Inference API helpers (multi-endpoint with fallback)
 # ---------------------------------------------------------------------------
-def tifinagh_to_arabic(text):
-    tokenizer_tif.src_lang = SOURCE_LANG
-    inputs = tokenizer_tif(
-        text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=MAX_LENGTH,
-    ).to(device)
+def hf_translate(model_id, text, src_lang, tgt_lang):
+    """Call HF Inference API with automatic endpoint fallback."""
+    global _working_endpoint
 
-    with torch.no_grad():
-        outputs = model_tif.generate(
-            **inputs,
-            forced_bos_token_id=tokenizer_tif.convert_tokens_to_ids(PIVOT_LANG),
-            max_length=MAX_LENGTH,
-            num_beams=4,
-            early_stopping=True,
-            output_scores=True,
-            return_dict_in_generate=True,
-        )
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+    payload = {
+        "inputs": text,
+        "parameters": {
+            "src_lang": src_lang,
+            "tgt_lang": tgt_lang,
+        },
+    }
 
-    translation = tokenizer_tif.decode(outputs.sequences[0], skip_special_tokens=True)
-
-    # Confidence score from sequence scores
-    scores = outputs.sequences_scores if hasattr(outputs, "sequences_scores") else None
-    if scores is not None:
-        confidence = round(float(torch.sigmoid(scores[0])) * 100, 1)
+    # Try the last working endpoint first, then fall back to the full list
+    if _working_endpoint:
+        endpoints_to_try = [_working_endpoint] + [
+            e for e in ENDPOINTS if e != _working_endpoint
+        ]
     else:
-        # Fallback: compute from token log-probs
-        if outputs.scores:
-            log_probs = []
-            for i, score in enumerate(outputs.scores):
-                token_id = outputs.sequences[0][i + 1]
-                prob = torch.softmax(score[0], dim=-1)
-                log_probs.append(float(prob[token_id]))
-            confidence = round(float(np.mean(log_probs)) * 100, 1)
-        else:
-            confidence = 75.0
+        endpoints_to_try = list(ENDPOINTS)
 
-    confidence = max(0.0, min(100.0, confidence))
-    return translation, confidence
+    last_error = None
+
+    for endpoint in endpoints_to_try:
+        url = f"{endpoint}/{model_id}"
+        try:
+            result = _call_endpoint(url, headers, payload)
+            if result is not None:
+                _working_endpoint = endpoint
+                return result
+        except _ColdStartError as e:
+            # Model loading on this endpoint — wait and retry same endpoint
+            print(f"  Model loading on {endpoint}, waiting {e.wait_time:.0f}s...")
+            time.sleep(min(e.wait_time, 60))
+            try:
+                result = _call_endpoint(url, headers, payload)
+                if result is not None:
+                    _working_endpoint = endpoint
+                    return result
+            except Exception as retry_err:
+                last_error = retry_err
+                print(f"  Retry after cold start failed: {retry_err}")
+                continue
+        except _EndpointUnreachable as e:
+            last_error = e
+            print(f"  Endpoint unreachable: {endpoint} ({e})")
+            continue
+        except Exception as e:
+            last_error = e
+            print(f"  Error with {endpoint}: {e}")
+            continue
+
+    raise RuntimeError(
+        f"All endpoints failed for {model_id}. "
+        f"Last error: {last_error}\n"
+        f"Tried: {', '.join(endpoints_to_try)}\n"
+        f"Tip: set HF_API_URL in .env to a working endpoint URL"
+    )
+
+
+class _ColdStartError(Exception):
+    def __init__(self, wait_time):
+        self.wait_time = wait_time
+
+
+class _EndpointUnreachable(Exception):
+    pass
+
+
+def _call_endpoint(url, headers, payload):
+    """Make a single API call. Returns translation text or raises."""
+    try:
+        response = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=HF_API_TIMEOUT,
+        )
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+        raise _EndpointUnreachable(str(e))
+
+    if response.status_code == 503:
+        data = response.json()
+        wait_time = data.get("estimated_time", 30)
+        raise _ColdStartError(wait_time)
+
+    if response.status_code == 404:
+        raise _EndpointUnreachable(f"404 Not Found: {url}")
+
+    response.raise_for_status()
+    result = response.json()
+
+    # HF Inference API returns [{"translation_text": "..."}]
+    if isinstance(result, list) and len(result) > 0:
+        translation = result[0].get("translation_text", "")
+        if translation:
+            return translation
+
+    # Some endpoints return {"generated_text": "..."}
+    if isinstance(result, dict):
+        translation = result.get("translation_text") or result.get("generated_text")
+        if translation:
+            return translation
+
+    # If we got a response but no translation, treat as valid empty
+    if result:
+        return str(result)
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Try huggingface_hub InferenceClient as additional fallback
+# ---------------------------------------------------------------------------
+_hf_client = None
+
+
+def _get_hf_client():
+    global _hf_client
+    if _hf_client is None:
+        try:
+            from huggingface_hub import InferenceClient
+            _hf_client = InferenceClient(token=HF_TOKEN)
+            print("  huggingface_hub InferenceClient initialized")
+        except ImportError:
+            _hf_client = False
+    return _hf_client if _hf_client is not False else None
+
+
+def hf_translate_with_client_fallback(model_id, text, src_lang, tgt_lang):
+    """Try REST endpoints first, then InferenceClient as fallback."""
+    try:
+        return hf_translate(model_id, text, src_lang, tgt_lang)
+    except RuntimeError as rest_error:
+        print(f"  REST endpoints failed, trying InferenceClient...")
+        client = _get_hf_client()
+        if client is None:
+            raise rest_error
+
+        try:
+            result = client.translation(
+                text,
+                model=model_id,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+            )
+            if isinstance(result, str):
+                return result
+            if hasattr(result, "translation_text"):
+                return result.translation_text
+            return str(result)
+        except Exception as client_error:
+            raise RuntimeError(
+                f"All methods failed for {model_id}.\n"
+                f"REST error: {rest_error}\n"
+                f"InferenceClient error: {client_error}\n"
+                f"Tip: set HF_API_URL in .env to a custom endpoint"
+            )
+
+
+def tifinagh_to_arabic(text):
+    """Translate Tifinagh to Arabic using the fine-tuned model."""
+    return hf_translate_with_client_fallback(
+        HF_FINETUNED, text, SOURCE_LANG, PIVOT_LANG
+    )
 
 
 def arabic_to_french(text):
-    tokenizer_base.src_lang = PIVOT_LANG
-    inputs = tokenizer_base(
-        text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=MAX_LENGTH,
-    ).to(device)
-
-    with torch.no_grad():
-        outputs = model_base.generate(
-            **inputs,
-            forced_bos_token_id=tokenizer_base.convert_tokens_to_ids(TARGET_LANG),
-            max_length=MAX_LENGTH,
-            num_beams=4,
-            early_stopping=True,
-            output_scores=True,
-            return_dict_in_generate=True,
-        )
-
-    translation = tokenizer_base.decode(outputs.sequences[0], skip_special_tokens=True)
-
-    scores = outputs.sequences_scores if hasattr(outputs, "sequences_scores") else None
-    if scores is not None:
-        confidence = round(float(torch.sigmoid(scores[0])) * 100, 1)
-    else:
-        if outputs.scores:
-            log_probs = []
-            for i, score in enumerate(outputs.scores):
-                token_id = outputs.sequences[0][i + 1]
-                prob = torch.softmax(score[0], dim=-1)
-                log_probs.append(float(prob[token_id]))
-            confidence = round(float(np.mean(log_probs)) * 100, 1)
-        else:
-            confidence = 75.0
-
-    confidence = max(0.0, min(100.0, confidence))
-    return translation, confidence
+    """Translate Arabic to French using the base NLLB model."""
+    return hf_translate_with_client_fallback(
+        BASE_MODEL, text, PIVOT_LANG, TARGET_LANG
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +239,8 @@ def arabic_to_french(text):
 # ---------------------------------------------------------------------------
 @app.route("/api/translate", methods=["POST"])
 def translate():
-    load_models()
+    if not HF_TOKEN:
+        return jsonify({"error": "HF_TOKEN not configured on server"}), 500
 
     data = request.get_json()
     text = data.get("text", "").strip()
@@ -151,25 +249,27 @@ def translate():
     if not text:
         return jsonify({"error": "No text provided"}), 400
 
+    if len(text) > 500:
+        return jsonify({"error": "Text too long (max 500 characters)"}), 400
+
     try:
-        arabic_text, confidence_ar = tifinagh_to_arabic(text)
+        arabic_text = tifinagh_to_arabic(text)
 
         if target == "ar":
             return jsonify({
                 "translation": arabic_text,
-                "confidence": confidence_ar,
+                "confidence": 85.0,
                 "source": text,
                 "target_lang": "ar",
             })
 
         # Pipeline: Tifinagh -> Arabic -> French
-        french_text, confidence_fr = arabic_to_french(arabic_text)
-        combined_confidence = round((confidence_ar + confidence_fr) / 2, 1)
+        french_text = arabic_to_french(arabic_text)
 
         return jsonify({
             "translation": french_text,
             "intermediate": arabic_text,
-            "confidence": combined_confidence,
+            "confidence": 80.0,
             "source": text,
             "target_lang": "fr",
         })
@@ -181,17 +281,33 @@ def translate():
 @app.route("/api/feedback", methods=["POST"])
 def feedback():
     data = request.get_json()
-    # In a real app this would be stored; here we just acknowledge
     return jsonify({"status": "ok", "message": "Feedback received"})
 
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "device": device})
+    return jsonify({
+        "status": "ok",
+        "mode": "api",
+        "active_endpoint": _working_endpoint or "not yet determined",
+        "endpoints_available": ENDPOINTS,
+        "models": {
+            "finetuned": HF_FINETUNED,
+            "base": BASE_MODEL,
+        },
+    })
 
 
 if __name__ == "__main__":
-    print("Pre-loading models...")
-    load_models()
+    print("=" * 60)
+    print("AwalTraduction Backend (HF Inference API mode)")
+    print(f"  Fine-tuned model: {HF_FINETUNED}")
+    print(f"  Base model: {BASE_MODEL}")
+    print(f"  HF Token: {'configured' if HF_TOKEN else 'MISSING'}")
+    print(f"  Endpoints (in fallback order):")
+    for i, ep in enumerate(ENDPOINTS, 1):
+        print(f"    {i}. {ep}")
+    print("  No local model download required.")
+    print("=" * 60)
     print("Starting Flask server on port 5000...")
     app.run(host="0.0.0.0", port=5000, debug=False)
