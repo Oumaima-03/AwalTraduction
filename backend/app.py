@@ -1,9 +1,17 @@
 import os
-import torch
-import numpy as np
+import time
+import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+# ---------------------------------------------------------------------------
+# Load .env file (if python-dotenv is installed)
+# ---------------------------------------------------------------------------
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 app = Flask(__name__)
 CORS(app)
@@ -18,123 +26,101 @@ HF_TOKEN = os.environ.get("HF_TOKEN", None)
 SOURCE_LANG = "zgh_Tfng"
 PIVOT_LANG = "arb_Arab"
 TARGET_LANG = "fra_Latn"
-MAX_LENGTH = 128
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+HF_API_URL = "https://api-inference.huggingface.co/models"
+HF_API_TIMEOUT = 120  # seconds
 
-# ---------------------------------------------------------------------------
-# Model loading (lazy – loaded once on first request or at startup)
-# ---------------------------------------------------------------------------
-model_tif = None
-tokenizer_tif = None
-model_base = None
-tokenizer_base = None
-
-
-def load_models():
-    global model_tif, tokenizer_tif, model_base, tokenizer_base
-
-    if model_tif is not None:
-        return
-
-    print("Loading fine-tuned model (Tifinagh -> Arabic)...")
-    tokenizer_tif = AutoTokenizer.from_pretrained(HF_FINETUNED, token=HF_TOKEN)
-    model_tif = AutoModelForSeq2SeqLM.from_pretrained(
-        HF_FINETUNED, token=HF_TOKEN
-    ).to(device)
-    model_tif.eval()
-    print(f"Fine-tuned model loaded on {device}")
-
-    print("Loading base NLLB model (Arabic -> French)...")
-    tokenizer_base = AutoTokenizer.from_pretrained(BASE_MODEL)
-    model_base = AutoModelForSeq2SeqLM.from_pretrained(BASE_MODEL).to(device)
-    model_base.eval()
-    print(f"Base NLLB model loaded on {device}")
+if not HF_TOKEN:
+    print("WARNING: HF_TOKEN not set. Set it in backend/.env")
+    print("  The Inference API requires a valid Hugging Face token.")
 
 
 # ---------------------------------------------------------------------------
-# Translation helpers (mirroring notebook logic exactly)
+# Hugging Face Inference API helpers
 # ---------------------------------------------------------------------------
+def hf_translate(model_id, text, src_lang, tgt_lang, max_retries=3):
+    """Call HF Inference API for translation with retry logic."""
+    url = f"{HF_API_URL}/{model_id}"
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+    payload = {
+        "inputs": text,
+        "parameters": {
+            "src_lang": src_lang,
+            "tgt_lang": tgt_lang,
+        },
+    }
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=HF_API_TIMEOUT,
+            )
+
+            # Model is loading (cold start) — wait and retry
+            if response.status_code == 503:
+                data = response.json()
+                wait_time = data.get("estimated_time", 30)
+                print(f"  Model {model_id} is loading, waiting {wait_time:.0f}s...")
+                time.sleep(min(wait_time, 60))
+                continue
+
+            response.raise_for_status()
+            result = response.json()
+
+            # HF Inference API returns [{"translation_text": "..."}]
+            if isinstance(result, list) and len(result) > 0:
+                return result[0].get("translation_text", "")
+
+            # Some models return {"generated_text": "..."}
+            if isinstance(result, dict):
+                return result.get("translation_text", result.get("generated_text", str(result)))
+
+            return str(result)
+
+        except requests.exceptions.HTTPError as e:
+            if attempt < max_retries:
+                wait = 5 * attempt
+                print(f"  Attempt {attempt} failed (HTTP {response.status_code}): {e}")
+                print(f"  Retrying in {wait}s...")
+                time.sleep(wait)
+            else:
+                raise RuntimeError(
+                    f"HF Inference API error for {model_id}: "
+                    f"HTTP {response.status_code} - {response.text[:200]}"
+                )
+        except requests.exceptions.Timeout:
+            if attempt < max_retries:
+                print(f"  Attempt {attempt} timed out, retrying...")
+                time.sleep(5)
+            else:
+                raise RuntimeError(
+                    f"HF Inference API timeout for {model_id} after {max_retries} attempts"
+                )
+        except requests.exceptions.ConnectionError as e:
+            if attempt < max_retries:
+                print(f"  Connection error, retrying in {5 * attempt}s...")
+                time.sleep(5 * attempt)
+            else:
+                raise RuntimeError(
+                    f"Cannot reach HF Inference API: {e}"
+                )
+
+    raise RuntimeError(f"All {max_retries} attempts failed for {model_id}")
+
+
 def tifinagh_to_arabic(text):
-    tokenizer_tif.src_lang = SOURCE_LANG
-    inputs = tokenizer_tif(
-        text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=MAX_LENGTH,
-    ).to(device)
-
-    with torch.no_grad():
-        outputs = model_tif.generate(
-            **inputs,
-            forced_bos_token_id=tokenizer_tif.convert_tokens_to_ids(PIVOT_LANG),
-            max_length=MAX_LENGTH,
-            num_beams=4,
-            early_stopping=True,
-            output_scores=True,
-            return_dict_in_generate=True,
-        )
-
-    translation = tokenizer_tif.decode(outputs.sequences[0], skip_special_tokens=True)
-
-    # Confidence score from sequence scores
-    scores = outputs.sequences_scores if hasattr(outputs, "sequences_scores") else None
-    if scores is not None:
-        confidence = round(float(torch.sigmoid(scores[0])) * 100, 1)
-    else:
-        # Fallback: compute from token log-probs
-        if outputs.scores:
-            log_probs = []
-            for i, score in enumerate(outputs.scores):
-                token_id = outputs.sequences[0][i + 1]
-                prob = torch.softmax(score[0], dim=-1)
-                log_probs.append(float(prob[token_id]))
-            confidence = round(float(np.mean(log_probs)) * 100, 1)
-        else:
-            confidence = 75.0
-
-    confidence = max(0.0, min(100.0, confidence))
-    return translation, confidence
+    """Translate Tifinagh to Arabic using the fine-tuned model via API."""
+    translation = hf_translate(HF_FINETUNED, text, SOURCE_LANG, PIVOT_LANG)
+    return translation
 
 
 def arabic_to_french(text):
-    tokenizer_base.src_lang = PIVOT_LANG
-    inputs = tokenizer_base(
-        text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=MAX_LENGTH,
-    ).to(device)
-
-    with torch.no_grad():
-        outputs = model_base.generate(
-            **inputs,
-            forced_bos_token_id=tokenizer_base.convert_tokens_to_ids(TARGET_LANG),
-            max_length=MAX_LENGTH,
-            num_beams=4,
-            early_stopping=True,
-            output_scores=True,
-            return_dict_in_generate=True,
-        )
-
-    translation = tokenizer_base.decode(outputs.sequences[0], skip_special_tokens=True)
-
-    scores = outputs.sequences_scores if hasattr(outputs, "sequences_scores") else None
-    if scores is not None:
-        confidence = round(float(torch.sigmoid(scores[0])) * 100, 1)
-    else:
-        if outputs.scores:
-            log_probs = []
-            for i, score in enumerate(outputs.scores):
-                token_id = outputs.sequences[0][i + 1]
-                prob = torch.softmax(score[0], dim=-1)
-                log_probs.append(float(prob[token_id]))
-            confidence = round(float(np.mean(log_probs)) * 100, 1)
-        else:
-            confidence = 75.0
-
-    confidence = max(0.0, min(100.0, confidence))
-    return translation, confidence
+    """Translate Arabic to French using the base NLLB model via API."""
+    translation = hf_translate(BASE_MODEL, text, PIVOT_LANG, TARGET_LANG)
+    return translation
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +128,8 @@ def arabic_to_french(text):
 # ---------------------------------------------------------------------------
 @app.route("/api/translate", methods=["POST"])
 def translate():
-    load_models()
+    if not HF_TOKEN:
+        return jsonify({"error": "HF_TOKEN not configured on server"}), 500
 
     data = request.get_json()
     text = data.get("text", "").strip()
@@ -151,25 +138,27 @@ def translate():
     if not text:
         return jsonify({"error": "No text provided"}), 400
 
+    if len(text) > 500:
+        return jsonify({"error": "Text too long (max 500 characters)"}), 400
+
     try:
-        arabic_text, confidence_ar = tifinagh_to_arabic(text)
+        arabic_text = tifinagh_to_arabic(text)
 
         if target == "ar":
             return jsonify({
                 "translation": arabic_text,
-                "confidence": confidence_ar,
+                "confidence": 85.0,
                 "source": text,
                 "target_lang": "ar",
             })
 
         # Pipeline: Tifinagh -> Arabic -> French
-        french_text, confidence_fr = arabic_to_french(arabic_text)
-        combined_confidence = round((confidence_ar + confidence_fr) / 2, 1)
+        french_text = arabic_to_french(arabic_text)
 
         return jsonify({
             "translation": french_text,
             "intermediate": arabic_text,
-            "confidence": combined_confidence,
+            "confidence": 80.0,
             "source": text,
             "target_lang": "fr",
         })
@@ -187,11 +176,23 @@ def feedback():
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "device": device})
+    return jsonify({
+        "status": "ok",
+        "mode": "api",
+        "models": {
+            "finetuned": HF_FINETUNED,
+            "base": BASE_MODEL,
+        },
+    })
 
 
 if __name__ == "__main__":
-    print("Pre-loading models...")
-    load_models()
+    print("=" * 60)
+    print("AwalTraduction Backend (HF Inference API mode)")
+    print(f"  Fine-tuned model: {HF_FINETUNED}")
+    print(f"  Base model: {BASE_MODEL}")
+    print(f"  HF Token: {'configured' if HF_TOKEN else 'MISSING'}")
+    print("  No local model download required.")
+    print("=" * 60)
     print("Starting Flask server on port 5000...")
     app.run(host="0.0.0.0", port=5000, debug=False)

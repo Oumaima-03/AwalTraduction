@@ -9,10 +9,15 @@ Frontend (React + Tailwind CSS + Framer Motion)
         |
     API REST (Flask)
         |
+    HF Inference API
+        |
 Modele NLLB fine-tune (Tifinagh -> Arabe)
         |
 Modele NLLB original (Arabe -> Francais)
 ```
+
+Les modeles sont executes sur les serveurs Hugging Face via l'API d'inference.
+Aucun telechargement local de modeles n'est necessaire.
 
 ### Pipeline de traduction
 
@@ -58,6 +63,15 @@ AwalTraduction/
 └── README.md
 ```
 
+## Mode d'inference
+
+L'application utilise l'**API d'inference Hugging Face** pour la traduction. Aucun telechargement local de modeles (~5 GB) n'est necessaire.
+
+| Modele | Role | Taille sur HF |
+|---|---|---|
+| `Oumaima03/nllb-zgh-arb-V2` (fine-tune) | Tifinagh -> Arabe | ~2.46 GB |
+| `facebook/nllb-200-distilled-600M` (base) | Arabe -> Francais | ~2.48 GB |
+
 ## Installation et execution
 
 ### Prerequis
@@ -65,6 +79,7 @@ AwalTraduction/
 - Python 3.9+
 - Node.js 18+
 - npm
+- Un token Hugging Face (gratuit sur [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens))
 
 ### 1. Cloner le depot
 
@@ -76,9 +91,12 @@ cd AwalTraduction
 ### 2. Configurer le token Hugging Face
 
 ```bash
-cp .env.example .env
-# Editer .env et ajouter votre token HF_TOKEN
+cd backend
+cp ../.env.example .env
+# Editer .env et ajouter votre token : HF_TOKEN=hf_votre_token
 ```
+
+> **Important** : ne jamais exposer le token dans le code source ou les commits.
 
 ### 3. Backend (Flask)
 
@@ -91,7 +109,9 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Le serveur demarre sur `http://localhost:5000`
+Le serveur demarre immediatement sur `http://localhost:5000` (pas de telechargement de modeles).
+
+> **Note** : la premiere requete peut prendre 30-60s si le modele est en cold start sur les serveurs HF. Les requetes suivantes sont rapides (~2-5s).
 
 ### 4. Frontend (React)
 
@@ -105,11 +125,17 @@ npm run dev
 
 L'application est accessible sur `http://localhost:3000`
 
+### Variables d'environnement
+
+| Variable | Description | Requis |
+|---|---|---|
+| `HF_TOKEN` | Token Hugging Face pour l'API d'inference | Oui |
+
 ## Technologies
 
 - **Frontend** : React.js, Tailwind CSS, Framer Motion, React Icons, React Router
-- **Backend** : Python, Flask, Flask-CORS
-- **IA** : Transformers (Hugging Face), PyTorch, SentencePiece
+- **Backend** : Python, Flask, Flask-CORS, python-dotenv, requests
+- **IA** : Hugging Face Inference API (pas de telechargement local)
 - **Modeles** :
   - Fine-tune : [Oumaima03/nllb-zgh-arb-V2](https://huggingface.co/Oumaima03/nllb-zgh-arb-V2)
   - Base NLLB : [facebook/nllb-200-distilled-600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
