@@ -108,7 +108,7 @@ function Home() {
         >
           <div className="flex items-center justify-between mb-4">
             <span className="text-sm font-semibold text-accent dark:text-dark-accent uppercase tracking-wider flex items-center gap-2">
-              <span className="tifinagh-text text-lg">\u2D5C\u2D49\u2D3C\u2D49\u2D4F\u2D30\u2D56</span>
+              <span className="tifinagh-text text-lg">{"\u2D5C\u2D49\u2D3C\u2D49\u2D4F\u2D30\u2D56"}</span>
               Tifinagh
             </span>
           </div>
