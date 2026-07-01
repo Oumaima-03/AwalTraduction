@@ -1,9 +1,23 @@
 import os
+import sys
+import time
 import torch
 import numpy as np
+from pathlib import Path
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+from huggingface_hub import snapshot_download
+import huggingface_hub.constants
+
+# ---------------------------------------------------------------------------
+# Load .env file (if python-dotenv is installed)
+# ---------------------------------------------------------------------------
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 app = Flask(__name__)
 CORS(app)
@@ -23,12 +37,71 @@ MAX_LENGTH = 128
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 # ---------------------------------------------------------------------------
-# Model loading (lazy – loaded once on first request or at startup)
+# Hugging Face download configuration
+# ---------------------------------------------------------------------------
+# Increase default timeouts for large model downloads (default is 10s)
+huggingface_hub.constants.HF_HUB_DOWNLOAD_TIMEOUT = 300
+
+# Cache directory (defaults to ~/.cache/huggingface/hub)
+HF_CACHE_DIR = os.environ.get(
+    "HF_CACHE_DIR",
+    os.path.join(Path.home(), ".cache", "huggingface", "hub"),
+)
+
+# Model sizes for progress reporting
+MODEL_SIZES = {
+    HF_FINETUNED: "~2.46 GB",
+    BASE_MODEL: "~2.48 GB",
+}
+
+# ---------------------------------------------------------------------------
+# Enable hf_xet for faster downloads (if available)
+# ---------------------------------------------------------------------------
+try:
+    import hf_xet  # noqa: F401
+    print("hf_xet detected: accelerated downloads enabled")
+except ImportError:
+    print("hf_xet not installed: using standard HTTP downloads")
+    print("  Install with: pip install hf_xet")
+    print("  For faster model downloads on slow connections")
+
+# ---------------------------------------------------------------------------
+# Model loading (loaded once, cached on disk, never re-downloaded)
 # ---------------------------------------------------------------------------
 model_tif = None
 tokenizer_tif = None
 model_base = None
 tokenizer_base = None
+
+
+def download_with_retry(repo_id, token=None, max_retries=3):
+    """Download model with retry logic and progress reporting."""
+    size_str = MODEL_SIZES.get(repo_id, "unknown size")
+    print(f"  Repository: {repo_id} ({size_str})")
+    print(f"  Cache dir: {HF_CACHE_DIR}")
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(f"  Download attempt {attempt}/{max_retries}...")
+            start = time.time()
+            path = snapshot_download(
+                repo_id,
+                token=token,
+                cache_dir=HF_CACHE_DIR,
+            )
+            elapsed = time.time() - start
+            print(f"  Model ready in {elapsed:.1f}s (from cache or download)")
+            return path
+        except Exception as e:
+            error_name = type(e).__name__
+            if attempt < max_retries:
+                wait = 10 * attempt
+                print(f"  Attempt {attempt} failed ({error_name}): {e}")
+                print(f"  Retrying in {wait}s... (download resumes where it left off)")
+                time.sleep(wait)
+            else:
+                print(f"  All {max_retries} attempts failed for {repo_id}")
+                raise
 
 
 def load_models():
@@ -37,19 +110,34 @@ def load_models():
     if model_tif is not None:
         return
 
-    print("Loading fine-tuned model (Tifinagh -> Arabic)...")
-    tokenizer_tif = AutoTokenizer.from_pretrained(HF_FINETUNED, token=HF_TOKEN)
+    print("=" * 60)
+    print("Loading models (first launch downloads ~4.98 GB total)")
+    print("Models are cached locally after first download.")
+    print("=" * 60)
+
+    print("\n[1/2] Fine-tuned model (Tifinagh -> Arabic)...")
+    download_with_retry(HF_FINETUNED, token=HF_TOKEN)
+    tokenizer_tif = AutoTokenizer.from_pretrained(
+        HF_FINETUNED, token=HF_TOKEN, cache_dir=HF_CACHE_DIR,
+    )
     model_tif = AutoModelForSeq2SeqLM.from_pretrained(
-        HF_FINETUNED, token=HF_TOKEN
+        HF_FINETUNED, token=HF_TOKEN, cache_dir=HF_CACHE_DIR,
     ).to(device)
     model_tif.eval()
-    print(f"Fine-tuned model loaded on {device}")
+    print(f"  Fine-tuned model loaded on {device}")
 
-    print("Loading base NLLB model (Arabic -> French)...")
-    tokenizer_base = AutoTokenizer.from_pretrained(BASE_MODEL)
-    model_base = AutoModelForSeq2SeqLM.from_pretrained(BASE_MODEL).to(device)
+    print("\n[2/2] Base NLLB model (Arabic -> French)...")
+    download_with_retry(BASE_MODEL)
+    tokenizer_base = AutoTokenizer.from_pretrained(
+        BASE_MODEL, cache_dir=HF_CACHE_DIR,
+    )
+    model_base = AutoModelForSeq2SeqLM.from_pretrained(
+        BASE_MODEL, cache_dir=HF_CACHE_DIR,
+    ).to(device)
     model_base.eval()
-    print(f"Base NLLB model loaded on {device}")
+    print(f"  Base NLLB model loaded on {device}")
+
+    print("\nAll models loaded successfully.")
 
 
 # ---------------------------------------------------------------------------

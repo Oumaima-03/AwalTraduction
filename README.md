@@ -58,6 +58,16 @@ AwalTraduction/
 └── README.md
 ```
 
+## Taille des modeles
+
+| Modele | Fichier principal | Taille |
+|---|---|---|
+| `Oumaima03/nllb-zgh-arb-V2` (fine-tune) | `model.safetensors` | ~2.46 GB |
+| `facebook/nllb-200-distilled-600M` (base) | `pytorch_model.bin` | ~2.48 GB |
+| **Total** | | **~4.98 GB** |
+
+Les modeles sont telecharges automatiquement depuis Hugging Face au premier lancement et mis en cache dans `~/.cache/huggingface/hub/`. Les lancements suivants utilisent le cache local sans re-telechargement.
+
 ## Installation et execution
 
 ### Prerequis
@@ -65,6 +75,8 @@ AwalTraduction/
 - Python 3.9+
 - Node.js 18+
 - npm
+- ~5 GB d'espace disque pour les modeles
+- ~4 GB de RAM minimum
 
 ### 1. Cloner le depot
 
@@ -76,9 +88,12 @@ cd AwalTraduction
 ### 2. Configurer le token Hugging Face
 
 ```bash
-cp .env.example .env
-# Editer .env et ajouter votre token HF_TOKEN
+cd backend
+cp ../.env.example .env
+# Editer .env et ajouter votre token : HF_TOKEN=hf_votre_token
 ```
+
+> **Important** : ne jamais exposer le token dans le code source ou les commits.
 
 ### 3. Backend (Flask)
 
@@ -91,7 +106,9 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Le serveur demarre sur `http://localhost:5000`
+Le premier lancement telecharge les modeles (~5 GB, peut prendre 5-15 min selon la connexion). Le serveur demarre sur `http://localhost:5000` une fois les modeles charges.
+
+**En cas de timeout pendant le telechargement** : le script utilise `resume_download=True` et reessaie automatiquement 3 fois. Si le probleme persiste, `hf-xet` (inclus dans requirements.txt) accelere les telechargements.
 
 ### 4. Frontend (React)
 
@@ -105,11 +122,18 @@ npm run dev
 
 L'application est accessible sur `http://localhost:3000`
 
+### Variables d'environnement optionnelles
+
+| Variable | Description | Defaut |
+|---|---|---|
+| `HF_TOKEN` | Token Hugging Face (requis si modele prive) | `None` |
+| `HF_CACHE_DIR` | Repertoire de cache des modeles | `~/.cache/huggingface/hub` |
+
 ## Technologies
 
 - **Frontend** : React.js, Tailwind CSS, Framer Motion, React Icons, React Router
-- **Backend** : Python, Flask, Flask-CORS
-- **IA** : Transformers (Hugging Face), PyTorch, SentencePiece
+- **Backend** : Python, Flask, Flask-CORS, python-dotenv
+- **IA** : Transformers (Hugging Face), PyTorch, SentencePiece, hf-xet
 - **Modeles** :
   - Fine-tune : [Oumaima03/nllb-zgh-arb-V2](https://huggingface.co/Oumaima03/nllb-zgh-arb-V2)
   - Base NLLB : [facebook/nllb-200-distilled-600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
