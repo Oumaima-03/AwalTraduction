@@ -30,21 +30,37 @@ function Home() {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
 
+  const containsTifinagh = (text) => {
+    const tifinaghRange = /[\u2D30-\u2D7F]/;
+    return tifinaghRange.test(text);
+  };
+
   const handleTranslate = async () => {
-    if (!inputText.trim()) {
+    const trimmed = inputText.trim();
+    if (!trimmed) {
       setError(t("errorEmpty"));
+      return;
+    }
+    if (!containsTifinagh(trimmed)) {
+      setError(t("warningNotTifinagh"));
       return;
     }
     setError("");
     setLoading(true);
     setResult(null);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000);
+
     try {
       const response = await fetch("/api/translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: inputText, target: targetLang }),
+        body: JSON.stringify({ text: trimmed, target: targetLang }),
+        signal: controller.signal,
       });
+
+      clearTimeout(timeoutId);
 
       if (!response.ok) {
         const errData = await response.json();
@@ -54,7 +70,12 @@ function Home() {
       const data = await response.json();
       setResult(data);
     } catch (err) {
-      setError(err.message || t("errorServer"));
+      clearTimeout(timeoutId);
+      if (err.name === "AbortError") {
+        setError(t("errorTimeout"));
+      } else {
+        setError(err.message || t("errorServer"));
+      }
     } finally {
       setLoading(false);
     }
