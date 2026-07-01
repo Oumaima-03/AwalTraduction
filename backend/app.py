@@ -151,6 +151,9 @@ def translate():
     if not text:
         return jsonify({"error": "No text provided"}), 400
 
+    if len(text) > 500:
+        return jsonify({"error": "Text too long (max 500 characters)"}), 400
+
     try:
         arabic_text, confidence_ar = tifinagh_to_arabic(text)
 
